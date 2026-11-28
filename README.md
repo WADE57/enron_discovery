@@ -127,10 +127,15 @@ Fonctionnalites:
 
 ### 1) Creer et activer l'environnement virtuel
 
-```bash
-# Depuis la racine du projet, entrer dans le dossier(enron_discovery) contenant manage.py
-cd enron_discovery
+Depuis la racine du projet, entrer dans le dossier(enron_discovery) contenant manage.py
 
+```bash
+cd enron_discovery
+```
+
+Ensuite, creer un environnement virtuel et installer les dependances:
+
+```bash
 python -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
