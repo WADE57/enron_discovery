@@ -14,7 +14,7 @@ Enron Discovery est une application web de recherche et d’exploration d’un c
 
 Le projet s’appuie sur Django pour le modèle de données, l’accès à la base et le rendu des pages. Une commande Django dédiée parcourt le corpus et importe les messages, leurs participants, leurs dossiers et les métadonnées des pièces jointes. PostgreSQL fournit la recherche plein texte et les index associés.
 
-Le code contient neuf tests Django portant sur les principales vues. Les traces de lancement communiquées confirment que les contrôles Django passent, que les migrations sont à jour et que les pages d’accueil, du tableau de bord et d’influence ont répondu avec le statut HTTP 200. Le nombre de messages réellement importés et le résultat d’exécution des tests ne sont pas établis par ces traces.
+La validation effectuée pour cette version comprend 12 tests Django réussis, trois tests unitaires du parsing/export Pandas réussis et un contrôle système Django sans anomalie. Les résultats mesurés lors de la relance complète de l'importeur, y compris les compteurs d'emails, les pièces jointes MIME détectées, les vecteurs FTS et les réponses candidates, sont détaillés plus bas.
 
 # Contexte et objectifs
 
@@ -48,10 +48,10 @@ L’application suit une architecture web classique :
 | PostgreSQL 16 | Stockage relationnel et recherche plein texte |
 | Docker Compose | Démarrage local de PostgreSQL |
 | `psycopg2-binary` | Connexion de Django à PostgreSQL |
-| Pandas | Dépendance disponible pour les traitements exploratoires |
+| Pandas | Export tabulaire CSV par lots pour l'analyse exploratoire |
 | Chart.js | Graphique mensuel du tableau de bord, chargé côté navigateur |
 
-La base PostgreSQL de développement est exposée sur le port hôte `5433`. Les paramètres de connexion doivent être configurés pour l’environnement local et ne doivent pas être réutilisés tels quels en production.
+La base PostgreSQL de développement est exposée sur le port hôte `5433` par défaut. Les paramètres de connexion peuvent être surchargés avec `DB_HOST` et `DB_PORT`. Les valeurs de développement ne constituent pas une configuration de production.
 
 # Modèle conceptuel des données
 
@@ -98,7 +98,7 @@ La configuration linguistique de la recherche n’est pas explicitement fixée d
 
 # Pipeline d’importation
 
-La commande `polls/management/commands/import_enron.py` reçoit le chemin racine du corpus avec l’option obligatoire `--path`. Elle parcourt récursivement les fichiers et utilise la bibliothèque Python `email` pour analyser les messages.
+La commande `polls/management/commands/import_enron.py` reçoit le chemin racine du corpus avec l’option obligatoire `--path`. Elle parcourt récursivement les fichiers et utilise le parseur MIME partagé de `scripts/email_parser.py`, basé sur la bibliothèque Python `email` et `BytesParser(policy=policy.default)`.
 
 ## Étapes de traitement
 
@@ -107,20 +107,29 @@ La commande `polls/management/commands/import_enron.py` reçoit le chemin racine
 3. Création ou récupération du dossier correspondant au répertoire courant.
 4. Lecture du fichier `.eml` et extraction des en-têtes expéditeur, destinataires, date, sujet, identifiant et réponse.
 5. Création ou récupération des employés ; un expéditeur de remplacement est utilisé si l’en-tête expéditeur est absent.
-6. Extraction du corps texte, avec suppression de certains blocs de réponse et disclaimers ciblés.
+6. Extraction du premier corps texte `text/plain` non vide, décodé selon le charset MIME déclaré ; les octets non décodables sont remplacés. Certains blocs de réponse, signatures et disclaimers sont retirés à l’aide de motifs ciblés.
 7. Validation des dates : les dates non analysables ou hors de la plage 1990–2010 sont enregistrées comme nulles.
-8. Création de l’email, association des destinataires To/Cc/Bcc et tentative de liaison avec le parent de conversation.
-9. Enregistrement des métadonnées des pièces jointes et alimentation du champ de recherche plein texte.
-10. Affichage d’un bilan comprenant notamment les messages importés, déjà présents, ignorés, en erreur, les dates invalides et les champs FTS non indexés.
+8. Création de l’email et association distincte des destinataires To/Cc/Bcc.
+9. Enregistrement idempotent des métadonnées des pièces jointes reconnues par leur nom ou leur disposition MIME ; le contenu binaire n’est pas stocké.
+10. Alimentation du champ de recherche plein texte, puis résolution différée des relations `In-Reply-To` par lots, y compris pour les messages déjà présents en base.
+11. Affichage d’un bilan comprenant notamment les messages importés, déjà présents, ignorés, en erreur, les dates invalides, les liens de thread résolus, les parents introuvables et les champs FTS manquants.
 
-L’import est incrémental par `message_id`, mais les enregistrements sont créés individuellement : le code ne met pas en œuvre `bulk_create` par lots. Les pièces jointes sont représentées par leurs métadonnées ; le contenu binaire n’est pas stocké dans le modèle.
+L’import est incrémental par `message_id`, mais les enregistrements de messages sont créés individuellement : le code ne met pas en œuvre `bulk_create` pour les emails. Les liens de thread sont mis à jour avec `bulk_update` par lots.
+
+Lors d’une relance, les emails déjà présents ne voient pas leurs champs principaux (sujet, corps, date et participants) réécrits. La nouvelle logique MIME s’applique aux nouveaux emails ; une correction rétroactive des corps déjà importés nécessite une réimportation dans une base reconstruite ou une procédure de mise à jour dédiée.
+
+## Export tabulaire Pandas
+
+Le script `python -m scripts.parse_emails` partage le parseur MIME et écrit un CSV à l’aide de DataFrames Pandas limités à des lots de 5 000 lignes. C’est une voie d’export et d’analyse exploratoire distincte : elle n’alimente pas directement les modèles Django ni la base PostgreSQL. L’import principal repose sur le module Python `email` et l’ORM Django, pas sur Pandas ; le critère d’un pipeline Pandas d’ingestion est donc seulement partiellement couvert par le projet.
 
 ## Limites du pipeline
 
-- Si un message parent n’a pas encore été importé lorsque sa réponse est traitée, le lien `in_reply_to` n’est pas établi automatiquement plus tard.
-- Pour les messages multiparties, le code conserve le premier segment `text/plain` décodé en UTF-8 ; les autres variantes ou encodages peuvent être incomplets.
-- Les erreurs sont comptabilisées et l’import continue, ce qui facilite le traitement d’un corpus hétérogène mais nécessite d’examiner le bilan final.
-- La commande valide les dates selon une plage choisie pour le corpus ; cette règle doit être réévaluée si d’autres sources sont importées.
+- Si un message parent n’est absent à la fois de la base et des sources parcourues, sa relation ne peut pas être résolue ; ces cas sont comptabilisés comme parents introuvables.
+- Le parseur sélectionne le premier corps texte `text/plain` non vide ; les messages ne contenant que du HTML ne sont pas convertis en texte.
+- Le nettoyage de signature et de disclaimer est fondé sur quelques motifs connus et ne supprime pas toutes les signatures du corpus.
+- Les pièces jointes ne sont conservées que sous forme de métadonnées.
+- Les emails déjà présents ne sont pas automatiquement re-parsés pour remplacer leurs champs principaux.
+- La commande valide les dates selon une plage choisie pour ce corpus ; cette règle doit être réévaluée si d’autres sources sont importées.
 
 # Fonctionnalités de l’application
 
@@ -171,51 +180,61 @@ L’application est ensuite accessible sur `http://127.0.0.1:8000/`. Les pages p
 
 ## Éléments confirmés
 
-Les traces de lancement fournies pour le projet indiquent :
+- `python manage.py check` : aucune anomalie détectée.
+- Les tests Django ont été exécutés contre PostgreSQL 16 dans un conteneur Python 3.12 et une base de test dédiée.
+- Les tests autonomes du parseur MIME et de l’export Pandas ont été exécutés avec le Python 3.12 de l’environnement du projet.
+- Les compteurs de la base de développement et les compteurs d’une relance de l’importeur sont indiqués ci-dessous séparément.
 
-- le contrôle système Django s’est terminé sans problème ;
-- `makemigrations` n’a détecté aucun changement ;
-- `migrate` n’a trouvé aucune migration en attente ;
-- le serveur de développement a démarré ;
-- les requêtes vers `/`, `/influence/` et `/dashboard/` ont répondu avec le statut HTTP 200.
-
-Ces vérifications confirment le démarrage de l’application et le rendu de ces pages dans l’environnement de démonstration. Elles ne démontrent pas à elles seules que le corpus complet a été importé ni que toutes les fonctionnalités retournent des résultats avec des données réelles.
+La suite de tests valide les comportements couverts par ses cas de test. Elle ne constitue pas un benchmark et ne démontre pas à elle seule l’exhaustivité de toutes les données du corpus.
 
 ## Tests automatisés
 
-Le fichier `polls/tests.py` contient neuf tests couvrant l’accueil, le tableau de bord, la recherche par mot-clé, expéditeur et dates, la pagination, les threads, l’influence et la liste des emails.
+Le fichier `polls/tests.py` contient douze tests couvrant l’accueil, le tableau de bord, la recherche par mot-clé, expéditeur et dates, la pagination, les threads, l’influence, la liste des emails, la résolution différée et un import MIME intégral sur un jeu de fichiers réduit.
 
 Commande à exécuter depuis `enron_discovery` avec PostgreSQL démarré :
 
 ```bash
 source .venv/bin/activate
 docker compose up -d
-python manage.py test polls -v 2
+TEST_DB_NAME=test_enron_discovery python manage.py test polls -v 2
 ```
 
-La suite n’a pas pu être exécutée dans l’environnement de rédaction de ce rapport : PostgreSQL n’était pas joignable sur `127.0.0.1:5433`. Aucun résultat « réussi » n’est donc revendiqué ici. Avant le rendu, il est recommandé de lancer cette commande dans l’environnement du projet et d’ajouter le résultat réel.
+Résultat observé : **12 tests Django réussis**. L’exécution fournie depuis l’environnement du projet a utilisé une base PostgreSQL isolée nommée `test_enron_discovery`, créée puis supprimée par Django.
+
+Dans cet environnement, `makemigrations` n’a détecté aucun changement de modèle et `migrate` n’avait aucune migration à appliquer à la base de développement.
+
+Trois tests unitaires ont également réussi pour le décodage d’un charset ISO-8859-1, l’extraction d’un corps texte et d’une pièce jointe MIME, et l’export CSV Pandas :
+
+```bash
+python -m unittest scripts.test_email_parser -v
+```
+
+Un contrôle manuel avec le serveur de développement a également confirmé des réponses HTTP 200 sur `/`, `/search/` et `/dashboard/`. Le chemin `/favicon.ico` renvoie 404, car aucune icône dédiée n’est fournie.
 
 ## Résultats de l’import
 
-Le nombre d’emails, d’employés et de pièces jointes effectivement présents dans la base n’est pas disponible dans les traces examinées. Il doit être relevé après import à l’aide de la commande de comptage de la section 7. Le bilan affiché par la commande d’import doit également être conservé pour documenter le nombre de fichiers traités et les erreurs rencontrées.
+La base de développement contenait avant la relance de l’importeur **517 401 emails**, **87 403 employés**, **0 pièce jointe enregistrée**, **0 vecteur FTS manquant** et **0 relation parent renseignée**. Le répertoire source contenait **517 401 fichiers**.
+
+La relance complète a parcouru les **517 401 fichiers** : **0 nouvel email**, **517 401 déjà présents**, **0 ignoré** et **0 erreur de parsing**. Elle a trouvé **0 réponse candidate**, créé **0 lien de thread**, relevé **0 parent introuvable** et terminé avec **0 vecteur FTS vide**. L’état final demeure **517 401 emails**, **87 403 employés**, **0 pièce jointe enregistrée** et **0 relation parent**. L’index `email_fts_gin_idx` sur `search_vector` a également été confirmé dans le catalogue PostgreSQL.
+
+Le résultat de zéro pièce jointe est vérifié comme absence de partie MIME de premier niveau reconnue par le parseur, mais ne prouve pas l’absence de pièces jointes dans l’ensemble du corpus. Une recherche textuelle trouve des chaînes `Content-Disposition` et `filename` dans des fichiers ; l’inspection d’un exemple (`platter-p/sent_items/14.`) montre que ces en-têtes MIME sont inclus dans le corps d’un message transféré dont le type MIME racine est `text/plain`. Ils ne constituent donc pas des pièces jointes MIME directes pour l’importeur. De même, certains fichiers contiennent des lignes `In-Reply-To` ou `References` dans des messages cités, mais aucune de ces valeurs n’a été exposée comme en-tête du message racine par le parseur ; le bilan n’a donc trouvé aucune réponse candidate. La reconstruction des threads est validée par le test d’intégration synthétique, tandis que le corpus réel ne fournit actuellement aucun lien racine à exploiter.
 
 # Limites et améliorations envisagées
 
-1. **Compléter la validation** : exécuter les neuf tests avec PostgreSQL, puis consigner le résultat et les versions utilisées.
-2. **Documenter l’import réel** : indiquer le chemin/version du corpus, les compteurs d’import et les éventuelles erreurs, sans confondre la taille théorique du corpus avec les lignes chargées.
-3. **Fiabiliser les threads** : ajouter une étape de résolution après import pour relier les réponses dont le parent a été importé plus tard.
-4. **Améliorer l’ingestion** : prendre en charge les encodages variés, les alternatives multiparties et les cas d’en-têtes invalides avec des tests dédiés.
-5. **Évaluer les performances** : mesurer l’import et les requêtes sur un volume documenté avant d’annoncer un gain de performance.
-6. **Préciser la recherche** : choisir explicitement la configuration linguistique PostgreSQL et tester la pertinence sur des termes du corpus.
-7. **Enrichir l’analyse d’influence** : inclure éventuellement Cc/Bcc et remplacer la table actuelle par un vrai graphe interactif.
-8. **Préparer une mise en production** : externaliser les secrets, désactiver le mode debug, mettre en place une authentification adaptée et utiliser un serveur WSGI/ASGI de production plutôt que `runserver`.
-9. **Vérifier la suppression d’index redondants** : l’identifiant `message_id` est unique et possède aussi un index déclaré dans le modèle ; l’utilité de cet index additionnel devrait être confirmée.
+1. **Threads du corpus** : le parseur n’a trouvé aucune réponse candidate dans les en-têtes racine et aucune relation n’est enregistrée. Des chaînes `In-Reply-To` et `References` apparaissent dans des contenus cités ; elles ne suffisent pas à reconstruire les conversations sans analyse dédiée de ces messages imbriqués.
+2. **Corps HTML** : ajouter éventuellement une conversion HTML-vers-texte pour les messages sans partie `text/plain`.
+3. **Nettoyage des signatures** : étendre les motifs avec des exemples vérifiés du corpus et conserver des tests de non-régression.
+4. **Recherche plein texte** : définir explicitement la configuration linguistique et mesurer la pertinence sur un jeu de requêtes choisi.
+5. **Performances** : mesurer l’import et les requêtes sur un environnement et un volume documentés avant d’annoncer un gain.
+6. **Analyse des interactions** : inclure éventuellement Cc/Bcc et remplacer la table actuelle par un vrai graphe interactif.
+7. **Mise en production** : externaliser les secrets, désactiver le mode debug, ajouter l’authentification requise et utiliser un serveur WSGI/ASGI de production plutôt que `runserver`.
+8. **Index redondant possible** : `message_id` est unique et possède également un index déclaré ; évaluer puis supprimer l’index additionnel si la base confirme qu’il est redondant.
 
 # Conclusion
 
-Enron Discovery met en œuvre une chaîne complète de structuration et de consultation : parsing de fichiers email, modélisation relationnelle, stockage PostgreSQL, recherche plein texte et interface Django. La séparation des entités et des types de destinataires permet de représenter les informations essentielles du corpus ; les pages web couvrent les principaux cas d’utilisation prévus.
+Enron Discovery met en œuvre le parsing de fichiers email, une modélisation relationnelle, le stockage PostgreSQL, la recherche plein texte et une interface Django. Le parseur MIME partagé assure le traitement des corps texte et des métadonnées des pièces jointes ; l’importeur effectue une passe différée pour reconstruire les liens de réponse. Pandas est utilisé dans une voie distincte d’export CSV.
 
-Les validations observées confirment que le projet démarre et que plusieurs pages répondent correctement. Pour présenter des résultats expérimentaux complets, il reste à exécuter les tests automatisés avec PostgreSQL accessible et à relever les compteurs de l’import réel. Les performances n’ayant pas été mesurées, elles ne sont pas quantifiées dans ce rapport.
+Les tests automatisés ont réussi dans un environnement PostgreSQL dédié et les compteurs d’import consignés ci-dessus décrivent l’état réellement observé. Les limites concernant les parents absents, le contenu HTML, les signatures et les performances restent explicitement documentées.
 
 # Références
 
