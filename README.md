@@ -19,7 +19,7 @@ https://www.cs.cmu.edu/~enron/
 - Backend et interface: Django 5.2
 - Base de donnees: PostgreSQL 16 (Docker)
 - Recherche plein texte: PostgreSQL FTS (SearchVector + index GIN)
-- Parsing/ingestion: Python (`email`, `re`, `datetime`)
+- Parsing/ingestion: Python (`email`); Pandas pour l'export tabulaire par lots
 - Environnement Python: `venv`
 - Versionnage: Git
 
@@ -32,12 +32,12 @@ enron_discovery/
 ├── requirements.txt
 ├── README.md
 ├── .gitignore
-├── enron_mail_20150507.tar.gz
 ├── data/
 ├── maildir/                               # non versionne (corpus)
 ├── scripts/
-│   ├── import_enron.py                    # scripts exploratoires
-│   └── parse_email.ipynb                  # usage Pandas exploratoire
+│   ├── email_parser.py                    # parsing MIME partagé
+│   ├── parse_emails.py                    # export CSV avec Pandas
+│   └── test_email_parser.py               # tests parser et export
 ├── polls/
 │   ├── admin.py
 │   ├── apps.py
@@ -112,11 +112,21 @@ Commande principale: `polls/management/commands/import_enron.py`
 Fonctionnalites:
 - parcours recursif des `.eml`
 - extraction `From`, `To`, `Cc`, `Bcc`, `Date`, `Subject`, `Message-ID`, `In-Reply-To`
-- nettoyage du corps (encodage + suppression basique signatures/disclaimers)
+- décodage MIME selon le charset déclaré et sélection d'un corps `text/plain`
+- nettoyage ciblé de certains blocs de réponse, signatures et disclaimers
 - creation des dossiers, collaborateurs, emails, pieces jointes
-- reconstruction des threads (`in_reply_to`)
+- résolution différée des relations `In-Reply-To` quand un parent est importé plus tard
 - mise a jour FTS (`search_vector`)
-- import idempotent/incremental (pas de reimport inutile)
+- import incrémental par `Message-ID`; une relance peut compléter les liens de threads,
+  les métadonnées de pièces jointes et les vecteurs FTS absents
+
+Les pièces jointes reconnues par leur nom de fichier ou leur disposition MIME sont
+représentées par leurs métadonnées ; leur contenu binaire n'est pas stocké dans le modèle.
+Le script Pandas est un export CSV analytique distinct : il n'alimente pas la base Django.
+
+```bash
+python -m scripts.parse_emails --path ./maildir --output ./data/emails.csv
+```
 
 ## 6. Installation et execution
 
@@ -171,9 +181,9 @@ python manage.py runserver
 Configuration PostgreSQL (`docker-compose.yml` + `settings.py`) :
 - DB: `enron_db`
 - User: `enron`
-- Password: `enron2026`
-- Host: `127.0.0.1`
-- Port hote: `5433`
+- Mot de passe de développement défini dans Docker Compose
+- Hôte local par défaut: `127.0.0.1`
+- Port hôte par défaut: `5433` (surcharge possible avec `DB_HOST` et `DB_PORT`)
 
 ## 7. URLs principales
 
@@ -228,7 +238,10 @@ Cette regle est appliquee a l'import et au dashboard mensuel pour conserver des 
 
 ## 10. Tests
 
-Le projet contient des tests Django dans `polls/tests.py` pour valider les principales fonctionnalités de l'interface:
+La suite comprend 12 tests Django dans `polls/tests.py` pour les vues, le parsing MIME,
+les pièces jointes et la résolution différée des threads. Trois tests autonomes dans
+`scripts/test_email_parser.py` couvrent le décodage MIME,
+la détection des pièces jointes et l'export Pandas.
 
 - page d'accueil (`home`)
 - dashboard (`dashboard`)
@@ -246,10 +259,23 @@ source .venv/bin/activate
 docker compose up -d
 python manage.py test polls -v 2
 ```
+
+Si une base de test portant le nom par défaut existe déjà, choisir un nom isolé :
+
+```bash
+TEST_DB_NAME=test_enron_discovery python manage.py test polls -v 2
+```
+
 Exécuter un test spécifique
 
 ```bash
 python manage.py test polls.tests.EnronViewsTestCase.test_search_by_keyword_fts -v 2
+```
+
+Les tests autonomes du parseur se lancent avec :
+
+```bash
+python -m unittest scripts.test_email_parser -v
 ```
 
 <!-- ## 10. Couverture des objectifs du sujet
