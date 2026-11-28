@@ -1,12 +1,14 @@
 import os
 import re
-import email
+from datetime import datetime
 from email.utils import parsedate_to_datetime, getaddresses
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.contrib.postgres.search import SearchVector
+from django.db import DatabaseError
 
 from polls.models import Employee, Email, Folder, Attachment
+from scripts.email_parser import parse_email_file
 
 
 class Command(BaseCommand):
@@ -38,45 +40,67 @@ class Command(BaseCommand):
         addresses = getaddresses([header])
         return [addr.lower().strip() for _name, addr in addresses if addr]
 
-    def clean_body(self, body):
-        if not body:
+    @staticmethod
+    def normalize_message_id(value):
+        if not value:
             return ""
-        body = body.strip()
-        body = re.split(r"\n[- ]*Original Message[- ]*\n", body, flags=re.IGNORECASE)[0]
-        body = re.split(r"\n--\s*\n", body)[0]
+        match = re.search(r"<[^>]+>", str(value))
+        return match.group(0) if match else str(value).strip()
 
-        disclaimer_patterns = [
-            r"This e-mail.*?may contain confidential information.*",
-            r"Ce message et toutes les pieces jointes sont confidentiels.*",
-        ]
-        for pattern in disclaimer_patterns:
-            body = re.sub(pattern, "", body, flags=re.IGNORECASE | re.DOTALL)
+    def resolve_pending_replies(self, pending_replies, batch_size=500):
+        linked = 0
+        unresolved = 0
+        reply_items = list(pending_replies.items())
 
-        return body.strip()
+        for offset in range(0, len(reply_items), batch_size):
+            batch = reply_items[offset : offset + batch_size]
+            child_ids = [message_id for message_id, _ in batch]
+            parent_ids = [parent_id for _, parent_id in batch]
+            children = Email.objects.filter(
+                message_id__in=child_ids, in_reply_to__isnull=True
+            ).in_bulk(field_name="message_id")
+            parents = Email.objects.filter(message_id__in=parent_ids).in_bulk(
+                field_name="message_id"
+            )
 
-    def extract_body(self, msg):
-        body = ""
-        if msg.is_multipart():
-            for part in msg.walk():
-                if part.get_content_type() == "text/plain":
-                    try:
-                        body = part.get_payload(decode=True).decode("utf-8", errors="ignore")
-                        break
-                    except Exception:
-                        continue
-        else:
-            try:
-                body = msg.get_payload(decode=True).decode("utf-8", errors="ignore")
-            except Exception:
-                body = ""
-        return self.clean_body(body)
+            changed = []
+            for child_id, parent_id in batch:
+                child = children.get(child_id)
+                parent = parents.get(parent_id)
+                if child is None or child_id == parent_id:
+                    continue
+                if parent is None:
+                    unresolved += 1
+                    continue
+                child.in_reply_to_id = parent.id
+                changed.append(child)
+
+            if changed:
+                Email.objects.bulk_update(changed, ["in_reply_to"])
+                linked += len(changed)
+
+        return linked, unresolved
+
+    @staticmethod
+    def store_attachments(email_obj, attachments):
+        for attachment in attachments:
+            Attachment.objects.get_or_create(
+                email=email_obj,
+                filename=attachment["filename"],
+                content_type=attachment["content_type"],
+                size=attachment["size"],
+            )
 
     def parse_email_date(self, date_str):
         if not date_str:
             return None
         try:
-            date = parsedate_to_datetime(date_str)
-        except Exception:
+            date = (
+                date_str
+                if isinstance(date_str, datetime)
+                else parsedate_to_datetime(str(date_str))
+            )
+        except (OverflowError, TypeError, ValueError):
             return None
 
         # Some malformed 2-digit years can be interpreted in the future (e.g. 2044).
@@ -88,8 +112,7 @@ class Command(BaseCommand):
         root_path = options["path"]
 
         if not os.path.isdir(root_path):
-            self.stdout.write(f"Chemin invalide: {root_path}")
-            return
+            raise CommandError(f"Chemin invalide: {root_path}")
 
         self.stdout.write(f"Debut import: {root_path}")
 
@@ -99,9 +122,7 @@ class Command(BaseCommand):
         self.stdout.write(f"Fichiers detectes: {total_files}")
 
         # Set des message_id deja en base -> reprise rapide sans reimport
-        existing_ids = set(
-            Email.objects.values_list("message_id", flat=True)
-        )
+        existing_ids = dict(Email.objects.values_list("message_id", "id"))
         self.stdout.write(f"Message-ID deja en base: {len(existing_ids)}")
 
         processed = 0
@@ -111,6 +132,7 @@ class Command(BaseCommand):
         errors = 0
         fts_skipped = 0
         invalid_dates = 0
+        pending_replies = {}
 
         unknown_sender, _ = Employee.objects.get_or_create(
             email="unknown@enron.local",
@@ -126,16 +148,24 @@ class Command(BaseCommand):
                 filepath = os.path.join(root, filename)
 
                 try:
-                    with open(filepath, "rb") as f:
-                        msg = email.message_from_binary_file(f)
-
-                    message_id = msg.get("Message-ID", filename)
-                    subject = msg.get("Subject", "") or ""
-                    date_str = msg.get("Date")
+                    parsed = parse_email_file(filepath)
+                    message_id = parsed["message_id"] or filename
+                    subject = parsed["subject"]
+                    date_str = parsed["date"]
+                    parent_message_id = self.normalize_message_id(
+                        parsed["in_reply_to"]
+                    )
+                    if parent_message_id:
+                        pending_replies[message_id] = parent_message_id
 
                     # Skip rapide si deja importe
                     if message_id in existing_ids:
                         already_exists += 1
+                        if parsed["attachments"]:
+                            email_obj = Email.objects.only("id").get(
+                                pk=existing_ids[message_id]
+                            )
+                            self.store_attachments(email_obj, parsed["attachments"])
                         if processed % 10000 == 0:
                             self.stdout.write(
                                 f"Progression: {processed}/{total_files} | "
@@ -148,14 +178,12 @@ class Command(BaseCommand):
                     if date_str and date is None:
                         invalid_dates += 1
 
-                    from_header = msg.get("From")
-                    to_addrs = self.parse_addresses(msg.get("To"))
-                    cc_addrs = self.parse_addresses(msg.get("Cc"))
-                    bcc_addrs = self.parse_addresses(msg.get("Bcc"))
-                    in_reply_to = msg.get("In-Reply-To")
-                    body = self.extract_body(msg)
+                    to_addrs = self.parse_addresses(parsed["to"])
+                    cc_addrs = self.parse_addresses(parsed["cc"])
+                    bcc_addrs = self.parse_addresses(parsed["bcc"])
+                    body = parsed["body"]
 
-                    sender_email = self.parse_addresses(from_header)
+                    sender_email = self.parse_addresses(parsed["from"])
                     sender = self.get_or_create_employee(sender_email[0]) if sender_email else unknown_sender
                     if not sender:
                         skipped += 1
@@ -170,7 +198,7 @@ class Command(BaseCommand):
                         folder=folder,
                     )
                     imported += 1
-                    existing_ids.add(message_id)
+                    existing_ids[message_id] = email_obj.id
 
                     # Destinataires
                     for addr in to_addrs:
@@ -188,39 +216,18 @@ class Command(BaseCommand):
                         if emp:
                             email_obj.bcc_employees.add(emp)
 
-                    # Thread
-                    if in_reply_to:
-                        try:
-                            parent = Email.objects.get(message_id=in_reply_to)
-                            email_obj.in_reply_to = parent
-                            email_obj.save(update_fields=["in_reply_to"])
-                        except Email.DoesNotExist:
-                            pass
-
-                    # Pieces jointes (sans doublon)
-                    for part in msg.walk():
-                        if part.get_content_disposition() == "attachment":
-                            filename_att = part.get_filename()
-                            if not filename_att:
-                                continue
-                            payload = part.get_payload(decode=True) or b""
-                            size = len(payload)
-                            content_type = part.get_content_type() or ""
-
-                            Attachment.objects.get_or_create(
-                                email=email_obj,
-                                filename=filename_att,
-                                content_type=content_type,
-                                size=size,
-                            )
+                    self.store_attachments(email_obj, parsed["attachments"])
 
                     # FTS: on essaye, sinon on garde l'email sans index FTS
                     try:
                         Email.objects.filter(id=email_obj.id).update(
                             search_vector=SearchVector("subject", "body")
                         )
-                    except Exception:
+                    except DatabaseError as error:
                         fts_skipped += 1
+                        self.stderr.write(
+                            f"FTS non indexé pour {message_id} ({filepath}): {error}"
+                        )
 
                 except Exception as e:
                     errors += 1
@@ -233,9 +240,27 @@ class Command(BaseCommand):
                         f"ignores={skipped} erreurs={errors}"
                     )
 
+        self.stdout.write("Résolution différée des relations de réponse...")
+        linked, unresolved = self.resolve_pending_replies(pending_replies)
+        missing_search_vectors = Email.objects.filter(
+            search_vector__isnull=True
+        ).count()
+        if missing_search_vectors:
+            Email.objects.filter(search_vector__isnull=True).update(
+                search_vector=SearchVector("subject", "body")
+            )
+            missing_search_vectors = Email.objects.filter(
+                search_vector__isnull=True
+            ).count()
         self.stdout.write(
             f"Resume: traites={processed}, importes={imported}, deja={already_exists}, "
             f"ignores={skipped}, erreurs={errors}, fts_non_indexes={fts_skipped}, "
-            f"dates_invalides={invalid_dates}"
+            f"dates_invalides={invalid_dates}, "
+            f"reponses_candidates={len(pending_replies)}, threads_lies={linked}, "
+            f"parents_introuvables={unresolved}, "
+            f"search_vector_vide={missing_search_vectors}, "
+            f"emails_en_base={Email.objects.count()}, "
+            f"employes_en_base={Employee.objects.count()}, "
+            f"pieces_jointes_en_base={Attachment.objects.count()}"
         )
         self.stdout.write("Import termine")

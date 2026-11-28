@@ -45,5 +45,8 @@ jobs:
       - name: Run migrations
         run: python manage.py migrate
 
+      - name: Run parser and Pandas tests
+        run: python -m unittest scripts.test_email_parser -v
+
       - name: Run tests
         run: python manage.py test polls -v 2

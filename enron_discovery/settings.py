@@ -10,6 +10,7 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/5.2/ref/settings/
 """
 
+import os
 from pathlib import Path
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -80,9 +81,11 @@ DATABASES = {
         'NAME': 'enron_db',
         'USER': 'enron',
         'PASSWORD': 'enron2026',
-        # 'HOST': 'localhost',
-        'HOST': '127.0.0.1',
-        'PORT': '5433',               # ← très important : 5433 (pas 5432)
+        'HOST': os.getenv('DB_HOST', '127.0.0.1'),
+        'PORT': os.getenv('DB_PORT', '5433'),
+        'TEST': {
+            'NAME': os.getenv('TEST_DB_NAME', 'test_enron_discovery'),
+        },
     }
 }
 

@@ -63,16 +63,16 @@
   </g>
 
   <path class="relation" d="M365 357 C420 330 445 330 500 357"/>
-  <text class="label" x="372" y="302">envoie (1,N)</text>
+  <text class="label" x="370" y="264">Employee: (0,N), Email: (1,1)</text>
 
   <path class="many" d="M500 545 C445 615 420 615 365 495"/>
   <text class="label" x="368" y="680">destinataires To / Cc / Bcc (N,N)</text>
 
   <path class="relation" d="M1030 285 C975 285 955 365 890 365"/>
-  <text class="label" x="900" y="250">contient (1,N)</text>
+  <text class="label" x="900" y="140">Email (0,1) / Folder (0,N)</text>
 
   <path class="relation" d="M890 580 C955 600 970 635 1030 650"/>
-  <text class="label" x="895" y="665">possède (1,N)</text>
+  <text class="label" x="895" y="525">Email (0,N) / PJ (1,1)</text>
 
   <path class="relation" d="M575 285 C540 190 850 190 815 285"/>
   <text class="label" x="570" y="177">réponse : parent (0,1) / réponses (0,N)</text>

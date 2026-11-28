@@ -1,10 +1,16 @@
 from datetime import timedelta
+from email.message import EmailMessage
+from io import StringIO
+from pathlib import Path
+import tempfile
 
+from django.core.management import call_command
 from django.contrib.postgres.search import SearchVector
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
 
+from .management.commands.import_enron import Command as ImportEnronCommand
 from .models import Email, Employee, Folder
 
 
@@ -211,3 +217,83 @@ class EnronViewsTestCase(TestCase):
         self.assertIn("emails", response.context)
         self.assertIn("stats", response.context)
         self.assertEqual(response.context["stats"]["total_emails"], 4)
+
+    def test_import_command_resolves_parent_imported_later(self):
+        parent = Email.objects.create(
+            message_id="<late-parent@enron>",
+            subject="Parent",
+            from_employee=self.alice,
+        )
+        child = Email.objects.create(
+            message_id="<early-child@enron>",
+            subject="Reply",
+            from_employee=self.bob,
+        )
+
+        linked, unresolved = ImportEnronCommand().resolve_pending_replies(
+            {child.message_id: parent.message_id}
+        )
+
+        child.refresh_from_db()
+        self.assertEqual((linked, unresolved), (1, 0))
+        self.assertEqual(child.in_reply_to_id, parent.id)
+
+    def test_import_command_reports_missing_thread_parent(self):
+        child = Email.objects.create(
+            message_id="<orphan-reply@enron>",
+            subject="Reply",
+            from_employee=self.bob,
+        )
+
+        linked, unresolved = ImportEnronCommand().resolve_pending_replies(
+            {child.message_id: "<missing-parent@enron>"}
+        )
+
+        child.refresh_from_db()
+        self.assertEqual((linked, unresolved), (0, 1))
+        self.assertIsNone(child.in_reply_to_id)
+
+    def test_import_command_parses_mime_and_links_later_parent(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            corpus = Path(temporary_directory)
+            child_message = EmailMessage()
+            child_message["From"] = "bob@enron.com"
+            child_message["To"] = "alice@enron.com"
+            child_message["Date"] = "Tue, 02 Jan 2001 12:00:00 +0000"
+            child_message["Message-ID"] = "<child@enron>"
+            child_message["In-Reply-To"] = "<parent@enron>"
+            child_message["Subject"] = "Re: project"
+            child_message.set_content("Réponse.")
+            (corpus / "a-child.eml").write_bytes(child_message.as_bytes())
+
+            parent_message = EmailMessage()
+            parent_message["From"] = "alice@enron.com"
+            parent_message["To"] = "bob@enron.com"
+            parent_message["Date"] = "Mon, 01 Jan 2001 12:00:00 +0000"
+            parent_message["Message-ID"] = "<parent@enron>"
+            parent_message["Subject"] = "Project"
+            parent_message.set_content("Message initial.")
+            parent_message.add_attachment(
+                b"notes",
+                maintype="text",
+                subtype="plain",
+                filename="notes.txt",
+            )
+            (corpus / "z-parent.eml").write_bytes(parent_message.as_bytes())
+
+            output = StringIO()
+            call_command(
+                "import_enron",
+                path=str(corpus),
+                stdout=output,
+                stderr=StringIO(),
+            )
+
+        parent = Email.objects.get(message_id="<parent@enron>")
+        child = Email.objects.get(message_id="<child@enron>")
+        self.assertEqual(child.in_reply_to_id, parent.id)
+        self.assertEqual(parent.attachments.get().filename, "notes.txt")
+        self.assertIsNotNone(parent.search_vector)
+        self.assertIn("importes=2", output.getvalue())
+        self.assertIn("threads_lies=1", output.getvalue())
+        self.assertIn("erreurs=0", output.getvalue())
