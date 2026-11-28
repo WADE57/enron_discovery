@@ -146,7 +146,7 @@ cd enron_discovery
 Ensuite, creer un environnement virtuel et installer les dependances:
 
 ```bash
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
 pip install -r requirements.txt
@@ -168,9 +168,14 @@ python manage.py migrate
 
 ### 4) Importer les emails
 
+Si le corpus se trouve dans `./maildir` à la racine du projet :
+
 ```bash
-python manage.py import_enron --path /chemin/vers/maildir
+python manage.py import_enron --path ./maildir
 ```
+
+Sinon, remplace `./maildir` par le chemin réel du dossier du corpus. Le chemin
+exemple doit exister ; la commande ne peut pas importer un chemin fictif.
 
 ### 5) Lancer le serveur
 
@@ -257,14 +262,11 @@ Depuis la racine du projet:
 ```bash
 source .venv/bin/activate
 docker compose up -d
-python manage.py test polls -v 2
-```
-
-Si une base de test portant le nom par défaut existe déjà, choisir un nom isolé :
-
-```bash
 TEST_DB_NAME=test_enron_discovery python manage.py test polls -v 2
 ```
+
+Le nom dédié évite de toucher à une base de test préexistante. Django crée cette
+base pour l'exécution puis la supprime à la fin.
 
 Exécuter un test spécifique
 
